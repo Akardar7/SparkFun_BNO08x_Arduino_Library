@@ -145,36 +145,43 @@ static const uint8_t advertise[] = {
     CMD_ADVERTISE_ALL
 };
 
-#define MAX_INSTANCES (1)
-static shtp_t instances[MAX_INSTANCES];
+// Give up on a transmission the sensor hub keeps refusing (unplugged, for example) after this long.
+#define TX_TIMEOUT_US (500000)
 
-static bool shtp_initialized = false;
+// All zero at start-up, so every pHal is 0: free
+static shtp_t instances[SH2_MAX_INSTANCES];
+
+#ifdef ESP_PLATFORM
+#include <freertos/FreeRTOS.h>
+static portMUX_TYPE shtpMux = portMUX_INITIALIZER_UNLOCKED;
+#define SHTP_LOCK()   portENTER_CRITICAL(&shtpMux)
+#define SHTP_UNLOCK() portEXIT_CRITICAL(&shtpMux)
+#else
+#define SHTP_LOCK()
+#define SHTP_UNLOCK()
+#endif
 
 // ------------------------------------------------------------------------
 // Private functions
 
-static void shtp_init(void)
+// Claim a free instance for this HAL, cleared
+static shtp_t *getInstance(sh2_Hal_t *pHal)
 {
-    // clear instance memory.
-    // In particular, this clears the pHal pointers which are used
-    // to determine if an instance is open and in-use.
-    memset(instances, 0, sizeof(instances));
+    shtp_t *pShtp = 0;
 
-    // Set the initialized flag so this doesn't happen again.
-    shtp_initialized = true;
-}
-
-static shtp_t *getInstance(void)
-{
-    for (int n = 0; n < MAX_INSTANCES; n++) {
+    SHTP_LOCK();
+    for (int n = 0; n < SH2_MAX_INSTANCES; n++) {
         if (instances[n].pHal == 0) {
-            // This instance is free
-            return &instances[n];
+            pShtp = &instances[n];
+            memset(pShtp, 0, sizeof(shtp_t));
+            pShtp->pHal = pHal;
+            break;
         }
     }
+    SHTP_UNLOCK();
 
-    // Can't give an instance, none are free
-    return 0;
+    // 0 if none are free
+    return pShtp;
 }
 
 // Register a listener for an app (advertisement listener)
@@ -307,8 +314,13 @@ static int txProcess(shtp_t *pShtp, uint8_t chan, const uint8_t* pData, uint32_t
 
         // Transmit (try repeatedly while HAL write returns 0)
         status = pShtp->pHal->write(pShtp->pHal, pShtp->outTransfer, lenField);
+        uint32_t start_us = pShtp->pHal->getTimeUs(pShtp->pHal);
         while (status == 0)
         {
+            if ((pShtp->pHal->getTimeUs(pShtp->pHal) - start_us) >= TX_TIMEOUT_US) {
+                status = SH2_ERR_TIMEOUT;
+                break;
+            }
             shtp_service(pShtp);
             status = pShtp->pHal->write(pShtp->pHal, pShtp->outTransfer, lenField);
         }
@@ -643,11 +655,6 @@ static void rxAssemble(shtp_t *pShtp, uint8_t *in, uint16_t len, uint32_t t_us)
 // HAL will be opened by this call.
 void *shtp_open(sh2_Hal_t *pHal)
 {
-    if (!shtp_initialized) {
-        // Perform one-time module initialization
-        shtp_init();
-    }
-    
     // Validate params
     if (pHal == 0) {
         // Error
@@ -655,17 +662,11 @@ void *shtp_open(sh2_Hal_t *pHal)
     }
 
     // Find an available instance for this open
-    shtp_t *pShtp = getInstance();
+    shtp_t *pShtp = getInstance(pHal);
     if (pShtp == 0) {
         // No instances available, return error
         return 0;
     }
-
-    // Clear the SHTP instance as a shortcut to initializing all fields
-    memset(pShtp, 0, sizeof(shtp_t));
-    
-    // Store reference to the HAL
-    pShtp->pHal = pHal;
 
     // Clear the asynchronous event callback point
     pShtp->eventCallback = 0;
@@ -703,7 +704,9 @@ void shtp_close(void *pInstance)
     
     // Clear pShtp
     // (Resetting pShtp->pHal to 0, returns this instance to the free pool)
+    SHTP_LOCK();
     memset(pShtp, 0, sizeof(shtp_t));
+    SHTP_UNLOCK();
 }
 
 // Register the pointer of the callback function for reporting asynchronous events

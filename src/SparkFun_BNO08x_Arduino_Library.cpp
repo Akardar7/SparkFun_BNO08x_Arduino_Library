@@ -42,16 +42,9 @@
 
 #include "SparkFun_BNO08x_Arduino_Library.h"
 
-int8_t _int_pin = -1, _reset_pin = -1;
-static TwoWire *_i2cPort = NULL;		//The generic connection to user's chosen I2C hardware
-static SPIClass *_spiPort = NULL;  		//The generic connection to user's chosen SPI hardware
-static uint8_t _deviceAddress = BNO08x_DEFAULT_ADDRESS; //Keeps track of I2C address. setI2CAddress changes this.
-unsigned long _spiPortSpeed = 3000000; //Optional user defined port speed
-uint8_t _cs;				 //Pin needed for SPI
-
-
-static sh2_SensorValue_t *_sensor_value = NULL;
-static bool _reset_occurred = false;
+// Pins, port, address and flags are kept per sensor in BNO08x_Hal (see the .h file).
+// The functions below get that struct as "self".
+#define HAL (static_cast<BNO08x_Hal *>(self))
 
 static int i2chal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len);
 static int i2chal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
@@ -62,23 +55,23 @@ static int i2chal_open(sh2_Hal_t *self);
 static uint32_t hal_getTimeUs(sh2_Hal_t *self);
 static void hal_callback(void *cookie, sh2_AsyncEvent_t *pEvent);
 static void sensorHandler(void *cookie, sh2_SensorEvent_t *pEvent);
-static void hal_hardwareReset(void);
+static void hal_hardwareReset(sh2_Hal_t *self);
 
-static bool i2c_write(const uint8_t *buffer, size_t len, bool stop = true,
+static bool i2c_write(sh2_Hal_t *self, const uint8_t *buffer, size_t len, bool stop = true,
         const uint8_t *prefix_buffer = nullptr, size_t prefix_len = 0);
 
-static bool i2c_read(uint8_t *buffer, size_t len, bool stop = true);
-static bool _i2c_read(uint8_t *buffer, size_t len, bool stop);
+static bool i2c_read(sh2_Hal_t *self, uint8_t *buffer, size_t len, bool stop = true);
+static bool _i2c_read(sh2_Hal_t *self, uint8_t *buffer, size_t len, bool stop);
 
-static bool hal_wait_for_int(void);
+static bool hal_wait_for_int(sh2_Hal_t *self);
 static int spihal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len);
 static int spihal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
                        uint32_t *t_us);
 static void spihal_close(sh2_Hal_t *self);
 static int spihal_open(sh2_Hal_t *self);
 
-static bool spi_read(uint8_t *buffer, size_t len, uint8_t sendvalue = 0xFF);
-static bool spi_write(const uint8_t *buffer, size_t len,
+static bool spi_read(sh2_Hal_t *self, uint8_t *buffer, size_t len, uint8_t sendvalue = 0xFF);
+static bool spi_write(sh2_Hal_t *self, const uint8_t *buffer, size_t len,
 			const uint8_t *prefix_buffer = nullptr, size_t prefix_len = 0);
 			
 
@@ -89,24 +82,24 @@ size_t maxBufferSize();
 //Returns false if sensor is not detected
 boolean BNO08x::begin(uint8_t deviceAddress, TwoWire &wirePort, int8_t user_INTPin, int8_t user_RSTPin)
 {
-  	_deviceAddress = deviceAddress;
-  	_i2cPort = &wirePort;
+  	_HAL._deviceAddress = deviceAddress;
+  	_HAL._i2cPort = &wirePort;
 
 	// if user passes in an INT pin, then lets set that up.
 	if(user_INTPin != -1)
 	{
-		_int_pin = user_INTPin;
-		pinMode(_int_pin, INPUT_PULLUP);
+		_HAL._int_pin = user_INTPin;
+		pinMode(_HAL._int_pin, INPUT_PULLUP);
 	}
 
 	// if user passes in an RESET pin, then lets set that up.
 	if(user_RSTPin != -1)
 	{
-		_reset_pin = user_RSTPin;
-		pinMode(_reset_pin, INPUT_PULLUP);
+		_HAL._reset_pin = user_RSTPin;
+		pinMode(_HAL._reset_pin, INPUT_PULLUP);
 	}
 
-  	if(_int_pin != -1) hal_wait_for_int();
+  	if(_HAL._int_pin != -1) hal_wait_for_int(&_HAL);
 
   	if (isConnected() == false) // Check for sensor by verifying ACK response
     	return (false); 
@@ -128,22 +121,22 @@ boolean BNO08x::begin(uint8_t deviceAddress, TwoWire &wirePort, int8_t user_INTP
 boolean BNO08x::beginSPI(uint8_t user_CSPin, uint8_t user_INTPin, uint8_t user_RSTPin, uint32_t spiPortSpeed, SPIClass &spiPort)
 {
 	//Get user settings
-	_spiPort = &spiPort;
-	_spiPortSpeed = spiPortSpeed;
-	if (_spiPortSpeed > 3000000)
-		_spiPortSpeed = 3000000; //BNO08x max is 3MHz
+	_HAL._spiPort = &spiPort;
+	_HAL._spiPortSpeed = spiPortSpeed;
+	if (_HAL._spiPortSpeed > 3000000)
+		_HAL._spiPortSpeed = 3000000; //BNO08x max is 3MHz
 
-	_cs = user_CSPin;
-	_int_pin = user_INTPin;
-	_reset_pin = user_RSTPin;
+	_HAL._cs = user_CSPin;
+	_HAL._int_pin = user_INTPin;
+	_HAL._reset_pin = user_RSTPin;
 
-	pinMode(_cs, OUTPUT);
-	pinMode(_int_pin, INPUT_PULLUP);
-	pinMode(_reset_pin, OUTPUT);
+	pinMode(_HAL._cs, OUTPUT);
+	pinMode(_HAL._int_pin, INPUT_PULLUP);
+	pinMode(_HAL._reset_pin, OUTPUT);
 
-	digitalWrite(_cs, HIGH); //Deselect BNO08x
+	digitalWrite(_HAL._cs, HIGH); //Deselect BNO08x
 
-	_spiPort->begin(); //Turn on SPI hardware
+	_HAL._spiPort->begin(); //Turn on SPI hardware
 
 	_HAL.open = spihal_open;
 	_HAL.close = spihal_close;
@@ -267,7 +260,7 @@ float BNO08x::getQuatI()
 	// 	}
 	// }
 	// return (quat);
-	return _sensor_value->un.rotationVector.i;
+	return sensorValue.un.rotationVector.i;
 }
 
 //Return the rotation vector quaternion J
@@ -287,7 +280,7 @@ float BNO08x::getQuatJ()
 		}
 	}
 	//return (quat);
-	return _sensor_value->un.rotationVector.j;
+	return sensorValue.un.rotationVector.j;
 }
 
 //Return the rotation vector quaternion K
@@ -307,49 +300,49 @@ float BNO08x::getQuatK()
 		}
 	}
 	//return (quat);
-	return _sensor_value->un.rotationVector.k;
+	return sensorValue.un.rotationVector.k;
 }
 
 //Return the rotation vector quaternion Real
 float BNO08x::getQuatReal()
 {
-	return _sensor_value->un.rotationVector.real;
+	return sensorValue.un.rotationVector.real;
 }
 
 //Return the rotation vector radian accuracy
 float BNO08x::getQuatRadianAccuracy()
 {
-	return _sensor_value->un.rotationVector.accuracy;
+	return sensorValue.un.rotationVector.accuracy;
 }
 
 //Return the rotation vector sensor event report status accuracy
 uint8_t BNO08x::getQuatAccuracy()
 {
-	return _sensor_value->status;
+	return sensorValue.status;
 }
 
 //Return the game rotation vector quaternion I
 float BNO08x::getGameQuatI()
 {
-	return _sensor_value->un.gameRotationVector.i;
+	return sensorValue.un.gameRotationVector.i;
 }
 
 //Return the game rotation vector quaternion J
 float BNO08x::getGameQuatJ()
 {
-	return _sensor_value->un.gameRotationVector.j;
+	return sensorValue.un.gameRotationVector.j;
 }
 
 //Return the game rotation vector quaternion K
 float BNO08x::getGameQuatK()
 {
-	return _sensor_value->un.gameRotationVector.k;
+	return sensorValue.un.gameRotationVector.k;
 }
 
 //Return the game rotation vector quaternion Real
 float BNO08x::getGameQuatReal()
 {
-	return _sensor_value->un.gameRotationVector.real;
+	return sensorValue.un.gameRotationVector.real;
 }
 
 //Gets the full acceleration
@@ -365,25 +358,25 @@ void BNO08x::getAccel(float &x, float &y, float &z, uint8_t &accuracy)
 //Return the acceleration component
 float BNO08x::getAccelX()
 {
-	return _sensor_value->un.accelerometer.x;
+	return sensorValue.un.accelerometer.x;
 }
 
 //Return the acceleration component
 float BNO08x::getAccelY()
 {
-	return _sensor_value->un.accelerometer.y;
+	return sensorValue.un.accelerometer.y;
 }
 
 //Return the acceleration component
 float BNO08x::getAccelZ()
 {
-	return _sensor_value->un.accelerometer.z;
+	return sensorValue.un.accelerometer.z;
 }
 
 //Return the acceleration component
 uint8_t BNO08x::getAccelAccuracy()
 {
-	return _sensor_value->status;
+	return sensorValue.status;
 }
 
 // linear acceleration, i.e. minus gravity
@@ -401,25 +394,25 @@ void BNO08x::getLinAccel(float &x, float &y, float &z, uint8_t &accuracy)
 //Return the acceleration component
 float BNO08x::getLinAccelX()
 {
-	return _sensor_value->un.linearAcceleration.x;
+	return sensorValue.un.linearAcceleration.x;
 }
 
 //Return the acceleration component
 float BNO08x::getLinAccelY()
 {
-	return _sensor_value->un.linearAcceleration.y;
+	return sensorValue.un.linearAcceleration.y;
 }
 
 //Return the acceleration component
 float BNO08x::getLinAccelZ()
 {
-	return _sensor_value->un.linearAcceleration.z;
+	return sensorValue.un.linearAcceleration.z;
 }
 
 //Return the acceleration component
 uint8_t BNO08x::getLinAccelAccuracy()
 {
-	return _sensor_value->status;
+	return sensorValue.status;
 }
 
 //Gets the full gyro vector
@@ -435,19 +428,19 @@ void BNO08x::getGyro(float &x, float &y, float &z, uint8_t &accuracy)
 //Return the gyro component
 float BNO08x::getGyroX()
 {
-	return _sensor_value->un.gyroscope.x;
+	return sensorValue.un.gyroscope.x;
 }
 
 //Return the gyro component
 float BNO08x::getGyroY()
 {
-	return _sensor_value->un.gyroscope.y;
+	return sensorValue.un.gyroscope.y;
 }
 
 //Return the gyro component
 float BNO08x::getGyroZ()
 {
-	return _sensor_value->un.gyroscope.z;
+	return sensorValue.un.gyroscope.z;
 }
 
 //Return the gyro component
@@ -460,43 +453,43 @@ uint8_t BNO08x::getGyroAccuracy()
 //x,y,z,bx,by,bz output floats
 void BNO08x::getUncalibratedGyro(float &x, float &y, float &z, float &bx, float &by, float &bz, uint8_t &accuracy)
 {
-	x = _sensor_value->un.gyroscopeUncal.x;
-	y = _sensor_value->un.gyroscopeUncal.y;
-	z = _sensor_value->un.gyroscopeUncal.z;
-	bx = _sensor_value->un.gyroscopeUncal.biasX;
-	by = _sensor_value->un.gyroscopeUncal.biasY;
-	bz = _sensor_value->un.gyroscopeUncal.biasZ;
-	accuracy = _sensor_value->status;
+	x = sensorValue.un.gyroscopeUncal.x;
+	y = sensorValue.un.gyroscopeUncal.y;
+	z = sensorValue.un.gyroscopeUncal.z;
+	bx = sensorValue.un.gyroscopeUncal.biasX;
+	by = sensorValue.un.gyroscopeUncal.biasY;
+	bz = sensorValue.un.gyroscopeUncal.biasZ;
+	accuracy = sensorValue.status;
 }
 //Return the gyro component
 float BNO08x::getUncalibratedGyroX()
 {
-	return _sensor_value->un.gyroscopeUncal.x;
+	return sensorValue.un.gyroscopeUncal.x;
 }
 //Return the gyro component
 float BNO08x::getUncalibratedGyroY()
 {
-	return _sensor_value->un.gyroscopeUncal.y;
+	return sensorValue.un.gyroscopeUncal.y;
 }
 //Return the gyro component
 float BNO08x::getUncalibratedGyroZ()
 {
-	return _sensor_value->un.gyroscopeUncal.z;
+	return sensorValue.un.gyroscopeUncal.z;
 }
 //Return the gyro component
 float BNO08x::getUncalibratedGyroBiasX()
 {
-	return _sensor_value->un.gyroscopeUncal.biasX;
+	return sensorValue.un.gyroscopeUncal.biasX;
 }
 //Return the gyro component
 float BNO08x::getUncalibratedGyroBiasY()
 {
-	return _sensor_value->un.gyroscopeUncal.biasY;
+	return sensorValue.un.gyroscopeUncal.biasY;
 }
 //Return the gyro component
 float BNO08x::getUncalibratedGyroBiasZ()
 {
-	return _sensor_value->un.gyroscopeUncal.biasZ;
+	return sensorValue.un.gyroscopeUncal.biasZ;
 }
 
 //Return the gyro component
@@ -517,24 +510,24 @@ void BNO08x::getGravity(float &x, float &y, float &z, uint8_t &accuracy)
 
 float BNO08x::getGravityX()
 {
-	return _sensor_value->un.gravity.x;
+	return sensorValue.un.gravity.x;
 }
 
 //Return the gravity component
 float BNO08x::getGravityY()
 {
-	return _sensor_value->un.gravity.y;
+	return sensorValue.un.gravity.y;
 }
 
 //Return the gravity component
 float BNO08x::getGravityZ()
 {
-	return _sensor_value->un.gravity.z;
+	return sensorValue.un.gravity.z;
 }
 
 uint8_t BNO08x::getGravityAccuracy()
 {
-	return _sensor_value->status;
+	return sensorValue.status;
 }
 
 //Gets the full mag vector
@@ -550,67 +543,67 @@ void BNO08x::getMag(float &x, float &y, float &z, uint8_t &accuracy)
 //Return the magnetometer component
 float BNO08x::getMagX()
 {
-	return _sensor_value->un.magneticField.x;
+	return sensorValue.un.magneticField.x;
 }
 
 //Return the magnetometer component
 float BNO08x::getMagY()
 {
-	return _sensor_value->un.magneticField.y;
+	return sensorValue.un.magneticField.y;
 }
 
 //Return the magnetometer component
 float BNO08x::getMagZ()
 {
-	return _sensor_value->un.magneticField.z;
+	return sensorValue.un.magneticField.z;
 }
 
 //Return the mag component
 uint8_t BNO08x::getMagAccuracy()
 {
-	return _sensor_value->status;
+	return sensorValue.status;
 }
 
 // Return Gyro Integrated Rotation Vector i
 float BNO08x::getGyroIntegratedRVI()
 {
-	return _sensor_value->un.gyroIntegratedRV.i;
+	return sensorValue.un.gyroIntegratedRV.i;
 }
 
 // Return Gyro Integrated Rotation Vector j
 float BNO08x::getGyroIntegratedRVJ()
 {
-	return _sensor_value->un.gyroIntegratedRV.j;
+	return sensorValue.un.gyroIntegratedRV.j;
 }
 
 // Return Gyro Integrated Rotation Vector k
 float BNO08x::getGyroIntegratedRVK()
 {
-	return _sensor_value->un.gyroIntegratedRV.k;
+	return sensorValue.un.gyroIntegratedRV.k;
 }
 
 // Return Gyro Integrated Rotation Vector real
 float BNO08x::getGyroIntegratedRVReal()
 {
-	return _sensor_value->un.gyroIntegratedRV.real;
+	return sensorValue.un.gyroIntegratedRV.real;
 }
 
 // Return Gyro Integrated Rotation Vector angVelX
 float BNO08x::getGyroIntegratedRVangVelX()
 {
-	return _sensor_value->un.gyroIntegratedRV.angVelX;
+	return sensorValue.un.gyroIntegratedRV.angVelX;
 }
 
 // Return Gyro Integrated Rotation Vector angVelY
 float BNO08x::getGyroIntegratedRVangVelY()
 {
-	return _sensor_value->un.gyroIntegratedRV.angVelY;
+	return sensorValue.un.gyroIntegratedRV.angVelY;
 }
 
 // Return Gyro Integrated Rotation Vector angVelZ
 float BNO08x::getGyroIntegratedRVangVelZ()
 {
-	return _sensor_value->un.gyroIntegratedRV.angVelZ;
+	return sensorValue.un.gyroIntegratedRV.angVelZ;
 }
 
 //Return the tap detector
@@ -624,75 +617,75 @@ uint8_t BNO08x::getTapDetector()
 //Return the step count
 uint16_t BNO08x::getStepCount()
 {
-	return _sensor_value->un.stepCounter.steps;
+	return sensorValue.un.stepCounter.steps;
 }
 
 //Return the stability classifier
 uint8_t BNO08x::getStabilityClassifier()
 {
-	return _sensor_value->un.stabilityClassifier.classification;
+	return sensorValue.un.stabilityClassifier.classification;
 }
 
 //Return the activity classifier
 uint8_t BNO08x::getActivityClassifier()
 {
-	return _sensor_value->un.personalActivityClassifier.mostLikelyState;
+	return sensorValue.un.personalActivityClassifier.mostLikelyState;
 }
 
 //Return the activity confindence
 uint8_t BNO08x::getActivityConfidence(uint8_t activity)
 {
-	return _sensor_value->un.personalActivityClassifier.confidence[activity];
+	return sensorValue.un.personalActivityClassifier.confidence[activity];
 }
 
 //Return the time stamp
 uint64_t BNO08x::getTimeStamp()
 {
-	return _sensor_value->timestamp;
+	return sensorValue.timestamp;
 }
 
 //Return raw mems value for the accel
 int16_t BNO08x::getRawAccelX()
 {
-	return _sensor_value->un.rawAccelerometer.x;
+	return sensorValue.un.rawAccelerometer.x;
 }
 //Return raw mems value for the accel
 int16_t BNO08x::getRawAccelY()
 {
-	return _sensor_value->un.rawAccelerometer.y;
+	return sensorValue.un.rawAccelerometer.y;
 }
 //Return raw mems value for the accel
 int16_t BNO08x::getRawAccelZ()
 {
-	return _sensor_value->un.rawAccelerometer.z;
+	return sensorValue.un.rawAccelerometer.z;
 }
 
 //Return raw mems value for the gyro
 int16_t BNO08x::getRawGyroX()
 {
-	return _sensor_value->un.rawGyroscope.x;
+	return sensorValue.un.rawGyroscope.x;
 }
 int16_t BNO08x::getRawGyroY()
 {
-	return _sensor_value->un.rawGyroscope.y;
+	return sensorValue.un.rawGyroscope.y;
 }
 int16_t BNO08x::getRawGyroZ()
 {
-	return _sensor_value->un.rawGyroscope.z;
+	return sensorValue.un.rawGyroscope.z;
 }
 
 //Return raw mems value for the mag
 int16_t BNO08x::getRawMagX()
 {
-	return _sensor_value->un.rawMagnetometer.x;
+	return sensorValue.un.rawMagnetometer.x;
 }
 int16_t BNO08x::getRawMagY()
 {
-	return _sensor_value->un.rawMagnetometer.y;
+	return sensorValue.un.rawMagnetometer.y;
 }
 int16_t BNO08x::getRawMagZ()
 {
-	return _sensor_value->un.rawMagnetometer.z;
+	return sensorValue.un.rawMagnetometer.z;
 }
 
 // //Given a record ID, read the Q1 value from the metaData record in the FRS (ya, it's complicated)
@@ -754,6 +747,7 @@ int16_t BNO08x::getRawMagZ()
 
 bool BNO08x::serviceBus(void)
 {
+  if (!sh2_select(&_HAL)) return false; // not started
   sh2_service();
   return true;
 }
@@ -761,6 +755,7 @@ bool BNO08x::serviceBus(void)
 //Send command to reset IC
 bool BNO08x::softReset(void)
 {
+  if (!sh2_select(&_HAL)) return false; // not started
   int status = sh2_devReset();
 
   if (status != SH2_OK) {
@@ -774,6 +769,7 @@ bool BNO08x::softReset(void)
 //(This one is for @jerabaul29)
 bool BNO08x::modeOn(void)
 {
+  if (!sh2_select(&_HAL)) return false; // not started
   int status = sh2_devOn();
 
   if (status != SH2_OK) {
@@ -787,6 +783,7 @@ bool BNO08x::modeOn(void)
 //(This one is for @jerabaul29)
 bool BNO08x::modeSleep(void)
 {
+  if (!sh2_select(&_HAL)) return false; // not started
   int status = sh2_devSleep();
 
   if (status != SH2_OK) {
@@ -953,6 +950,7 @@ bool BNO08x::enableActivityClassifier(uint16_t timeBetweenReports, uint32_t acti
 // Set the desired sensors to have active dynamic calibration
 bool BNO08x::setCalibrationConfig(uint8_t sensors)
 {
+  if (!sh2_select(&_HAL)) return false; // not started
   int status = sh2_setCalConfig(sensors);
 
   if (status != SH2_OK) {
@@ -964,6 +962,7 @@ bool BNO08x::setCalibrationConfig(uint8_t sensors)
 
 bool BNO08x::tareNow(bool zAxis, sh2_TareBasis_t basis)
 {
+  if (!sh2_select(&_HAL)) return false; // not started
   int status = sh2_setTareNow(zAxis ? TARE_AXIS_Z : TARE_AXIS_ALL, basis);
 
   if (status != SH2_OK) {
@@ -975,6 +974,7 @@ bool BNO08x::tareNow(bool zAxis, sh2_TareBasis_t basis)
 
 bool BNO08x::saveTare()
 {
+  if (!sh2_select(&_HAL)) return false; // not started
   int status = sh2_persistTare();
 
   if (status != SH2_OK) {
@@ -986,6 +986,7 @@ bool BNO08x::saveTare()
 
 bool BNO08x::clearTare()
 {
+  if (!sh2_select(&_HAL)) return false; // not started
   int status = sh2_clearTare();
 
   if (status != SH2_OK) {
@@ -1065,6 +1066,7 @@ bool BNO08x::clearTare()
 //See page 49 of reference manual and the 1000-4044 calibration doc
 bool BNO08x::saveCalibration()
 {
+  if (!sh2_select(&_HAL)) return false; // not started
   int status = sh2_saveDcdNow();
   if (status != SH2_OK) {
     return false;
@@ -1079,10 +1081,11 @@ bool BNO08x::saveCalibration()
 bool BNO08x::_init(int32_t sensor_id) {
   int status;
 
+  _HAL._sensor_value = &sensorValue;
   hardwareReset();
 
   // Open SH2 interface (also registers non-sensor event handler.)
-  status = sh2_open(&_HAL, hal_callback, NULL);
+  status = sh2_open(&_HAL, hal_callback, &_HAL);
   if (status != SH2_OK) {
     return false;
   }
@@ -1091,11 +1094,12 @@ bool BNO08x::_init(int32_t sensor_id) {
   memset(&prodIds, 0, sizeof(prodIds));
   status = sh2_getProdIds(&prodIds);
   if (status != SH2_OK) {
+    sh2_close(); // so that begin() can be tried again
     return false;
   }
 
   // Register sensor listener
-  sh2_setSensorCallback(sensorHandler, NULL);
+  sh2_setSensorCallback(sensorHandler, &_HAL);
 
   return true;
 }
@@ -1106,8 +1110,8 @@ bool BNO08x::_init(int32_t sensor_id) {
  * @return true: a reset has occured false: no reset has occoured
  */
 bool BNO08x::wasReset(void) {
-  bool x = _reset_occurred;
-  _reset_occurred = false;
+  bool x = _HAL._reset_occurred;
+  _HAL._reset_occurred = false;
 
   return x;
 }
@@ -1120,13 +1124,14 @@ bool BNO08x::wasReset(void) {
  * @return false: No new report available to fill
  */
 bool BNO08x::getSensorEvent() {
-  _sensor_value = &sensorValue;
+  if (!sh2_select(&_HAL)) return false; // not started
 
-  _sensor_value->timestamp = 0;
+  _HAL._new_event = false;
+  sensorValue.timestamp = 0;
 
   sh2_service();
 
-  if (_sensor_value->timestamp == 0 && _sensor_value->sensorId != SH2_GYRO_INTEGRATED_RV) {
+  if (!_HAL._new_event) {
     // no new events
     return false;
   }
@@ -1146,7 +1151,9 @@ bool BNO08x::getSensorEvent() {
  */
 bool BNO08x::enableReport(sh2_SensorId_t sensorId, uint32_t interval_us,
 							   	   uint32_t sensorSpecific) {
-  static sh2_SensorConfig_t config;
+  sh2_SensorConfig_t config;
+
+  if (!sh2_select(&_HAL)) return false; // not started
 
   // These sensor options are disabled or not used in most cases
   config.changeSensitivityEnabled = false;
@@ -1159,8 +1166,8 @@ bool BNO08x::enableReport(sh2_SensorId_t sensorId, uint32_t interval_us,
 
   config.reportInterval_us = interval_us;
 
-  if(_int_pin != -1) {
-	if (!hal_wait_for_int()) {
+  if(_HAL._int_pin != -1) {
+	if (!hal_wait_for_int(&_HAL)) {
       return 0;
   	}
   }
@@ -1182,12 +1189,12 @@ bool BNO08x::enableReport(sh2_SensorId_t sensorId, uint32_t interval_us,
 static int i2chal_open(sh2_Hal_t *self) {
   // Serial.println("I2C HAL open");
 
-  if(_int_pin != -1) hal_wait_for_int();
+  if(HAL->_int_pin != -1) hal_wait_for_int(self);
   
   uint8_t softreset_pkt[] = {5, 0, 1, 0, 1};
   bool success = false;
   for (uint8_t attempts = 0; attempts < 5; attempts++) {
-    if (i2c_write(softreset_pkt, 5)) {
+    if (i2c_write(self, softreset_pkt, 5)) {
       success = true;
       break;
     }
@@ -1209,14 +1216,14 @@ static int i2chal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
 
   // uint8_t *pBufferOrig = pBuffer;
 
-  if(_int_pin != -1) {
-	if (!hal_wait_for_int()) {
+  if(HAL->_int_pin != -1) {
+	if (!hal_wait_for_int(self)) {
     	return 0;
   	}
   }
 
   uint8_t header[4];
-  if (!i2c_read(header, 4)) {
+  if (!i2c_read(self, header, 4)) {
     return 0;
   }
 
@@ -1256,13 +1263,13 @@ static int i2chal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
     // Serial.print("Reading from I2C: "); Serial.println(read_size);
     // Serial.print("Remaining to read: "); Serial.println(cargo_remaining);
 
-	if(_int_pin != -1) {
-		if (!hal_wait_for_int()) {
+	if(HAL->_int_pin != -1) {
+		if (!hal_wait_for_int(self)) {
 			return 0;
 		}
 	}
 
-    if (!i2c_read(i2c_buffer, read_size)) {
+    if (!i2c_read(self, i2c_buffer, read_size)) {
       return 0;
     }
 
@@ -1309,13 +1316,13 @@ static int i2chal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
 
   uint16_t write_size = min(i2c_buffer_max, len);
 
-  if(_int_pin != -1) {
-	if (!hal_wait_for_int()) {
+  if(HAL->_int_pin != -1) {
+	if (!hal_wait_for_int(self)) {
     	return 0;
   	}
   }
 
-  if (!i2c_write(pBuffer, write_size)) {
+  if (!i2c_write(self, pBuffer, write_size)) {
     return 0;
   }
 
@@ -1327,16 +1334,16 @@ static int i2chal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
 *****************************************
 *****************************************/
 
-static void hal_hardwareReset(void) {
-  if (_reset_pin != -1) {
+static void hal_hardwareReset(sh2_Hal_t *self) {
+  if (HAL->_reset_pin != -1) {
     // Serial.println("BNO08x Hardware reset");
 
-    pinMode(_reset_pin, OUTPUT);
-    digitalWrite(_reset_pin, HIGH);
+    pinMode(HAL->_reset_pin, OUTPUT);
+    digitalWrite(HAL->_reset_pin, HIGH);
     delay(10);
-    digitalWrite(_reset_pin, LOW);
+    digitalWrite(HAL->_reset_pin, LOW);
     delay(10);
-    digitalWrite(_reset_pin, HIGH);
+    digitalWrite(HAL->_reset_pin, HIGH);
     delay(10);
   }
 }
@@ -1348,46 +1355,49 @@ static uint32_t hal_getTimeUs(sh2_Hal_t *self) {
 }
 
 static void hal_callback(void *cookie, sh2_AsyncEvent_t *pEvent) {
+  sh2_Hal_t *self = (sh2_Hal_t *)cookie;
   // If we see a reset, set a flag so that sensors will be reconfigured.
   if (pEvent->eventId == SH2_RESET) {
     // Serial.println("Reset!");
-    _reset_occurred = true;
+    HAL->_reset_occurred = true;
   }
 }
 
 // Handle sensor events.
 static void sensorHandler(void *cookie, sh2_SensorEvent_t *event) {
+  sh2_Hal_t *self = (sh2_Hal_t *)cookie;
   int rc;
 
   // Serial.println("Got an event!");
 
-  rc = sh2_decodeSensorEvent(_sensor_value, event);
+  rc = sh2_decodeSensorEvent(HAL->_sensor_value, event);
   if (rc != SH2_OK) {
     //Serial.println("BNO08x - Error decoding sensor event");
-    _sensor_value->timestamp = 0;
+    HAL->_sensor_value->timestamp = 0;
     return;
   }
+  HAL->_new_event = true;
 }
 
 /**
  * @brief Reset the device using the Reset pin
  *
  */
-void BNO08x::hardwareReset(void) { hal_hardwareReset(); }
+void BNO08x::hardwareReset(void) { hal_hardwareReset(&_HAL); }
 
 
 //Return the sensorID
 uint8_t BNO08x::getSensorEventID()
 {
-	return _sensor_value->sensorId;
+	return sensorValue.sensorId;
 }
 
 
 //Returns true if I2C device ack's
 boolean BNO08x::isConnected()
 {
-  	_i2cPort->beginTransmission((uint8_t)_deviceAddress);
-  	if (_i2cPort->endTransmission() != 0)
+  	_HAL._i2cPort->beginTransmission((uint8_t)_HAL._deviceAddress);
+  	if (_HAL._i2cPort->endTransmission() != 0)
     	return (false); //Sensor did not ACK
   	return (true);
 }
@@ -1410,7 +1420,7 @@ boolean BNO08x::isConnected()
  *    @param  stop Whether to send an I2C STOP signal on write
  *    @return True if write was successful, otherwise false.
  */
-bool i2c_write(const uint8_t *buffer, size_t len, bool stop,
+bool i2c_write(sh2_Hal_t *self, const uint8_t *buffer, size_t len, bool stop,
                                const uint8_t *prefix_buffer,
                                size_t prefix_len) {
   if ((len + prefix_len) > maxBufferSize()) {
@@ -1420,21 +1430,21 @@ bool i2c_write(const uint8_t *buffer, size_t len, bool stop,
     return false;
   }
 
-  _i2cPort->beginTransmission(_deviceAddress);
+  HAL->_i2cPort->beginTransmission(HAL->_deviceAddress);
 
   // Write the prefix data (usually an address)
   if ((prefix_len != 0) && (prefix_buffer != nullptr)) {
-    if (_i2cPort->write(prefix_buffer, prefix_len) != prefix_len) {
+    if (HAL->_i2cPort->write(prefix_buffer, prefix_len) != prefix_len) {
       return false;
     }
   }
 
   // Write the data itself
-  if (_i2cPort->write(buffer, len) != len) {
+  if (HAL->_i2cPort->write(buffer, len) != len) {
     return false;
   }
 
-  if (_i2cPort->endTransmission(stop) == 0) {
+  if (HAL->_i2cPort->endTransmission(stop) == 0) {
     return true;
   } else {
     return false;
@@ -1449,26 +1459,26 @@ bool i2c_write(const uint8_t *buffer, size_t len, bool stop,
  *    @param  stop Whether to send an I2C STOP signal on read
  *    @return True if read was successful, otherwise false.
  */
-boolean i2c_read(uint8_t *buffer, size_t len, bool stop) {
+boolean i2c_read(sh2_Hal_t *self, uint8_t *buffer, size_t len, bool stop) {
   size_t pos = 0;
   while (pos < len) {
     size_t read_len =
         ((len - pos) > maxBufferSize()) ? maxBufferSize() : (len - pos);
     bool read_stop = (pos < (len - read_len)) ? false : stop;
-    if (!_i2c_read(buffer + pos, read_len, read_stop))
+    if (!_i2c_read(self, buffer + pos, read_len, read_stop))
       return false;
     pos += read_len;
   }
   return true;
 }
 
-boolean _i2c_read(uint8_t *buffer, size_t len, bool stop) {
+boolean _i2c_read(sh2_Hal_t *self, uint8_t *buffer, size_t len, bool stop) {
 #if defined(TinyWireM_h)
-  size_t recv = _i2cPort->requestFrom((uint8_t)_deviceAddress, (uint8_t)len);
+  size_t recv = HAL->_i2cPort->requestFrom((uint8_t)HAL->_deviceAddress, (uint8_t)len);
 #elif defined(ARDUINO_ARCH_MEGAAVR)
-  size_t recv = _i2cPort->requestFrom(_deviceAddress, len, stop);
+  size_t recv = HAL->_i2cPort->requestFrom(HAL->_deviceAddress, len, stop);
 #else
-  size_t recv = _i2cPort->requestFrom((uint8_t)_deviceAddress, (uint8_t)len, (uint8_t)stop);
+  size_t recv = HAL->_i2cPort->requestFrom((uint8_t)HAL->_deviceAddress, (uint8_t)len, (uint8_t)stop);
 #endif
 
   if (recv != len) {
@@ -1477,7 +1487,7 @@ boolean _i2c_read(uint8_t *buffer, size_t len, bool stop) {
   }
 
   for (uint16_t i = 0; i < len; i++) {
-    buffer[i] = _i2cPort->read();
+    buffer[i] = HAL->_i2cPort->read();
   }
   return true;
 }
@@ -1495,20 +1505,20 @@ size_t maxBufferSize() { return _maxBufferSize; }
 static int spihal_open(sh2_Hal_t *self) {
   // Serial.println("SPI HAL open");
 
-  hal_wait_for_int();
+  hal_wait_for_int(self);
 
   return 0;
 }
 
-static bool hal_wait_for_int(void) {
+static bool hal_wait_for_int(sh2_Hal_t *self) {
   for (int i = 0; i < 500; i++) {
-    if (!digitalRead(_int_pin))
+    if (!digitalRead(HAL->_int_pin))
       return true;
     // Serial.print(".");
     delay(1);
   }
   // Serial.println("Timed out!");
-  hal_hardwareReset();
+  hal_hardwareReset(self);
 
   return false;
 }
@@ -1523,11 +1533,11 @@ static int spihal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
 
   uint16_t packet_size = 0;
 
-  if (!hal_wait_for_int()) {
+  if (!hal_wait_for_int(self)) {
     return 0;
   }
 
-  if (!spi_read(pBuffer, 4, 0x00)) {
+  if (!spi_read(self, pBuffer, 4, 0x00)) {
     return 0;
   }
 
@@ -1548,11 +1558,11 @@ static int spihal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
     return 0;
   }
 
-  if (!hal_wait_for_int()) {
+  if (!hal_wait_for_int(self)) {
     return 0;
   }
 
-  if (!spi_read(pBuffer, packet_size, 0x00)) {
+  if (!spi_read(self, pBuffer, packet_size, 0x00)) {
     return 0;
   }
 
@@ -1563,11 +1573,11 @@ static int spihal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
   // Serial.print("SPI HAL write packet size: ");
   // Serial.println(len);
 
-  if (!hal_wait_for_int()) {
+  if (!hal_wait_for_int(self)) {
     return 0;
   }
 
-  spi_write(pBuffer, len);
+  spi_write(self, pBuffer, len);
 
   return len;
 }
@@ -1587,16 +1597,16 @@ static int spihal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
  *    @return Always returns true because there's no way to test success of SPI
  * writes
  */
-static bool spi_read(uint8_t *buffer, size_t len, uint8_t sendvalue) {
+static bool spi_read(sh2_Hal_t *self, uint8_t *buffer, size_t len, uint8_t sendvalue) {
   memset(buffer, sendvalue, len); // clear out existing buffer
 
-	_spiPort->beginTransaction(SPISettings(_spiPortSpeed, MSBFIRST, SPI_MODE3));
-	digitalWrite(_cs, LOW);
+	HAL->_spiPort->beginTransaction(SPISettings(HAL->_spiPortSpeed, MSBFIRST, SPI_MODE3));
+	digitalWrite(HAL->_cs, LOW);
 
-  _spiPort->transfer(buffer, len);
+  HAL->_spiPort->transfer(buffer, len);
 
-  digitalWrite(_cs, HIGH);
-  _spiPort->endTransaction();
+  digitalWrite(HAL->_cs, HIGH);
+  HAL->_spiPort->endTransaction();
 
   return true;
 }
@@ -1612,21 +1622,21 @@ static bool spi_read(uint8_t *buffer, size_t len, uint8_t sendvalue) {
  *    @return Always returns true because there's no way to test success of SPI
  * writes
  */
-static bool spi_write(const uint8_t *buffer, size_t len,
+static bool spi_write(sh2_Hal_t *self, const uint8_t *buffer, size_t len,
                                const uint8_t *prefix_buffer,
                                size_t prefix_len) {
 
-	_spiPort->beginTransaction(SPISettings(_spiPortSpeed, MSBFIRST, SPI_MODE3));
-	digitalWrite(_cs, LOW);
+	HAL->_spiPort->beginTransaction(SPISettings(HAL->_spiPortSpeed, MSBFIRST, SPI_MODE3));
+	digitalWrite(HAL->_cs, LOW);
 
   // do the writing
 #if defined(ARDUINO_ARCH_ESP32)
-  if (_spiPort) {
+  if (HAL->_spiPort) {
     // if (prefix_len > 0) {
     //   _spiPort->transferBytes(prefix_buffer, nullptr, prefix_len);
     // }
     if (len > 0) {
-      _spiPort->transferBytes(buffer, nullptr, len);
+      HAL->_spiPort->transferBytes(buffer, nullptr, len);
     }
   } else
 #endif
@@ -1635,12 +1645,12 @@ static bool spi_write(const uint8_t *buffer, size_t len,
     //   _spiPort->transfer(prefix_buffer[i]);
     // }
     for (size_t i = 0; i < len; i++) {
-      _spiPort->transfer(buffer[i]);
+      HAL->_spiPort->transfer(buffer[i]);
     }
   }
 
-  digitalWrite(_cs, HIGH);
-  _spiPort->endTransaction();
+  digitalWrite(HAL->_cs, HIGH);
+  HAL->_spiPort->endTransaction();
 
   return true;
 }

@@ -141,6 +141,22 @@
 #define TARE_AR_VR_STABILIZED_ROTATION_VECTOR 4
 #define TARE_AR_VR_STABILIZED_GAME_ROTATION_VECTOR 5
 
+// The link to one sensor: every BNO08x object has its own, so several sensors can run at once.
+struct BNO08x_Hal : public sh2_Hal_t
+{
+	int8_t _int_pin = -1, _reset_pin = -1;
+	TwoWire *_i2cPort = NULL;	//The generic connection to user's chosen I2C hardware
+	SPIClass *_spiPort = NULL;	//The generic connection to user's chosen SPI hardware
+	uint8_t _deviceAddress = BNO08x_DEFAULT_ADDRESS; //Keeps track of I2C address
+	unsigned long _spiPortSpeed = 3000000; //Optional user defined port speed
+	uint8_t _cs = 0;			//Pin needed for SPI
+	bool _reset_occurred = false;
+	bool _new_event = false; //Set when a reading arrives
+	sh2_SensorValue_t *_sensor_value = NULL; //Where new readings go
+
+	~BNO08x_Hal() { if (sh2_select(this)) sh2_close(); } //Frees its place for another sensor
+};
+
 class BNO08x
 {
 public:
@@ -148,8 +164,8 @@ public:
 	boolean beginSPI(uint8_t user_CSPin, uint8_t user_INTPin, uint8_t user_RSTPin, uint32_t spiPortSpeed = 1000000, SPIClass &spiPort = SPI);
 	boolean isConnected();
 
-    sh2_ProductIds_t prodIds; ///< The product IDs returned by the sensor
-	sh2_SensorValue_t sensorValue;
+    sh2_ProductIds_t prodIds = {}; ///< The product IDs returned by the sensor
+	sh2_SensorValue_t sensorValue = {};
 
     void hardwareReset(void);
     bool wasReset(void); //Returns true if the sensor has reported a reset. Reading this will unflag the reset.
@@ -340,5 +356,5 @@ private:
 
 protected:
 	virtual bool _init(int32_t sensor_id = 0);
-	sh2_Hal_t _HAL; ///< The struct representing the SH2 Hardware Abstraction Layer
+	BNO08x_Hal _HAL; ///< The struct representing the SH2 Hardware Abstraction Layer
 };

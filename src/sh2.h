@@ -436,6 +436,17 @@ int sh2_open(sh2_Hal_t *pHal,
              sh2_EventCallback_t *eventCallback, void *eventCookie);
 
 /**
+ * @brief Choose which open sensor hub the other sh2_ functions act on.
+ *
+ * Up to SH2_MAX_INSTANCES (see sh2_hal.h) can be open at once, each identified by its own HAL struct.
+ * sh2_open() selects the one it opens. The choice is per task on the ESP32, so tasks don't disturb each other.
+ *
+ * @param pHal The same pointer that was given to sh2_open().
+ * @return true if that sensor hub is open and now selected, false (nothing changed) if it isn't open.
+ */
+bool sh2_select(sh2_Hal_t *pHal);
+
+/**
  * @brief Close a session with a sensor hub.
  *
  * This should be called at the end of a sensor hub session.  

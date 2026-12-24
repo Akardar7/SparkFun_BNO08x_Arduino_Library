@@ -1,3 +1,5 @@
+> **`four-imu` branch:** up to four sensors on one ESP32. See [FOUR_IMUS.md](FOUR_IMUS.md).
+
 SparkFun VR IMU BNO08X Arduino Library
 ===========================================================
 

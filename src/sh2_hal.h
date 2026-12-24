@@ -38,6 +38,15 @@
 // This needs to be a power of 2, greater than max of the above.
 #define SH2_HAL_DMA_SIZE (512)
 
+// How many sensors can be open at the same time. Each one takes about 2.5 kB of RAM.
+#ifndef SH2_MAX_INSTANCES
+#ifdef ESP_PLATFORM
+#define SH2_MAX_INSTANCES (4)
+#else
+#define SH2_MAX_INSTANCES (1)
+#endif
+#endif
+
 typedef struct sh2_Hal_s sh2_Hal_t;
 
 // The SH2 interface uses these functions to access the underlying

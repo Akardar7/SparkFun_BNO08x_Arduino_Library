@@ -289,6 +289,12 @@ struct sh2_s {
     uint32_t emptyPayloads;
     uint32_t unknownReportIds;
 
+    // Event message passed to eventCallback
+    sh2_AsyncEvent_t asyncEvent;
+
+    // Extends the 32-bit host time to 64 bits
+    uint32_t lastHostInt;
+    uint32_t rollovers;
 };
 
 #define SENSORHUB_BASE_TIMESTAMP_REF (0xFB)
@@ -320,11 +326,21 @@ typedef PACKED_STRUCT {
 // ------------------------------------------------------------------------
 // Private data
 
-// SH2 state
-sh2_t _sh2;
+// SH2 state, one per open sensor hub. A free entry has pHal == 0.
+static sh2_t sh2Instances[SH2_MAX_INSTANCES];
 
-// SH2 Async Event Message
-static sh2_AsyncEvent_t sh2AsyncEvent;
+// The one that the public functions act on: see sh2_select(). Separate for each task on the ESP32.
+#ifdef ESP_PLATFORM
+#include <freertos/FreeRTOS.h>
+static portMUX_TYPE sh2Mux = portMUX_INITIALIZER_UNLOCKED;
+#define SH2_LOCK()   portENTER_CRITICAL(&sh2Mux)
+#define SH2_UNLOCK() portEXIT_CRITICAL(&sh2Mux)
+static __thread sh2_t *pCurrent = &sh2Instances[0];
+#else
+#define SH2_LOCK()
+#define SH2_UNLOCK()
+static sh2_t *pCurrent = &sh2Instances[0];
+#endif
 
 // ------------------------------------------------------------------------
 // Private functions
@@ -443,18 +459,18 @@ static void sensorhubControlHdlr(void *cookie, uint8_t *payload, uint16_t len, u
                     GetFeatureResp_t * pGetFeatureResp;
                     pGetFeatureResp = (GetFeatureResp_t *)(payload + cursor);
 
-                    sh2AsyncEvent.eventId = SH2_GET_FEATURE_RESP;
-                    sh2AsyncEvent.sh2SensorConfigResp.sensorId = pGetFeatureResp->featureReportId;
-                    sh2AsyncEvent.sh2SensorConfigResp.sensorConfig.changeSensitivityEnabled = ((pGetFeatureResp->flags & FEAT_CHANGE_SENSITIVITY_ENABLED) != 0);
-                    sh2AsyncEvent.sh2SensorConfigResp.sensorConfig.changeSensitivityRelative = ((pGetFeatureResp->flags & FEAT_CHANGE_SENSITIVITY_RELATIVE) != 0);
-                    sh2AsyncEvent.sh2SensorConfigResp.sensorConfig.wakeupEnabled = ((pGetFeatureResp->flags & FEAT_WAKE_ENABLED) != 0);
-                    sh2AsyncEvent.sh2SensorConfigResp.sensorConfig.alwaysOnEnabled = ((pGetFeatureResp->flags & FEAT_ALWAYS_ON_ENABLED) != 0);
-                    sh2AsyncEvent.sh2SensorConfigResp.sensorConfig.changeSensitivity = pGetFeatureResp->changeSensitivity;
-                    sh2AsyncEvent.sh2SensorConfigResp.sensorConfig.reportInterval_us = pGetFeatureResp->reportInterval_uS;
-                    sh2AsyncEvent.sh2SensorConfigResp.sensorConfig.batchInterval_us = pGetFeatureResp->batchInterval_uS;
-                    sh2AsyncEvent.sh2SensorConfigResp.sensorConfig.sensorSpecific = pGetFeatureResp->sensorSpecific;
+                    pSh2->asyncEvent.eventId = SH2_GET_FEATURE_RESP;
+                    pSh2->asyncEvent.sh2SensorConfigResp.sensorId = pGetFeatureResp->featureReportId;
+                    pSh2->asyncEvent.sh2SensorConfigResp.sensorConfig.changeSensitivityEnabled = ((pGetFeatureResp->flags & FEAT_CHANGE_SENSITIVITY_ENABLED) != 0);
+                    pSh2->asyncEvent.sh2SensorConfigResp.sensorConfig.changeSensitivityRelative = ((pGetFeatureResp->flags & FEAT_CHANGE_SENSITIVITY_RELATIVE) != 0);
+                    pSh2->asyncEvent.sh2SensorConfigResp.sensorConfig.wakeupEnabled = ((pGetFeatureResp->flags & FEAT_WAKE_ENABLED) != 0);
+                    pSh2->asyncEvent.sh2SensorConfigResp.sensorConfig.alwaysOnEnabled = ((pGetFeatureResp->flags & FEAT_ALWAYS_ON_ENABLED) != 0);
+                    pSh2->asyncEvent.sh2SensorConfigResp.sensorConfig.changeSensitivity = pGetFeatureResp->changeSensitivity;
+                    pSh2->asyncEvent.sh2SensorConfigResp.sensorConfig.reportInterval_us = pGetFeatureResp->reportInterval_uS;
+                    pSh2->asyncEvent.sh2SensorConfigResp.sensorConfig.batchInterval_us = pGetFeatureResp->batchInterval_uS;
+                    pSh2->asyncEvent.sh2SensorConfigResp.sensorConfig.sensorSpecific = pGetFeatureResp->sensorSpecific;
 
-                    pSh2->eventCallback(pSh2->eventCookie, &sh2AsyncEvent);
+                    pSh2->eventCallback(pSh2->eventCookie, &pSh2->asyncEvent);
                 }
             }
 
@@ -481,9 +497,11 @@ static int opProcess(sh2_t *pSh2, const sh2_Op_t *pOp)
     int status = SH2_OK;
     uint32_t start_us = 0;
 
+    if (pSh2->pShtp == 0) return SH2_ERR;  // not open
+
     start_us = pSh2->pHal->getTimeUs(pSh2->pHal);
     
-    status = opStart(&_sh2, pOp);
+    status = opStart(pSh2, pOp);
     if (status != SH2_OK) {
         return status;
     }
@@ -524,19 +542,17 @@ static uint8_t getReportLen(sh2_t *pSh2, uint8_t reportId)
 }
 
 // Produce 64-bit microsecond timestamp for a sensor event
-static uint64_t touSTimestamp(uint32_t hostInt, int32_t referenceDelta, uint16_t delay)
+static uint64_t touSTimestamp(sh2_t *pSh2, uint32_t hostInt, int32_t referenceDelta, uint16_t delay)
 {
-    static uint32_t lastHostInt = 0;
-    static uint32_t rollovers = 0;
     uint64_t timestamp;
 
     // Count times hostInt timestamps rolled over to produce upper bits
-    if (hostInt < lastHostInt) {
-        rollovers++;
+    if (hostInt < pSh2->lastHostInt) {
+        pSh2->rollovers++;
     }
-    lastHostInt = hostInt;
+    pSh2->lastHostInt = hostInt;
     
-    timestamp = ((uint64_t)rollovers << 32);
+    timestamp = ((uint64_t)pSh2->rollovers << 32);
     timestamp += hostInt + (referenceDelta + delay) * 100;
 
     return timestamp;
@@ -581,7 +597,7 @@ static void sensorhubInputHdlr(sh2_t *pSh2, uint8_t *payload, uint16_t len, uint
             else {
                 uint8_t *pReport = payload+cursor;
                 uint16_t delay = ((pReport[2] & 0xFC) << 6) + pReport[3];
-                event.timestamp_uS = touSTimestamp(timestamp, referenceDelta, delay);
+                event.timestamp_uS = touSTimestamp(pSh2, timestamp, referenceDelta, delay);
                 event.reportId = reportId;
                 memcpy(event.report, pReport, reportLen);
                 event.len = reportLen;
@@ -652,9 +668,9 @@ static void executableDeviceHdlr(void *cookie, uint8_t *payload, uint16_t len, u
             pSh2->resetComplete = true;
             
             // Notify client that reset is complete.
-            sh2AsyncEvent.eventId = SH2_RESET;
+            pSh2->asyncEvent.eventId = SH2_RESET;
             if (pSh2->eventCallback) {
-                pSh2->eventCallback(pSh2->eventCookie, &sh2AsyncEvent);
+                pSh2->eventCallback(pSh2->eventCookie, &pSh2->asyncEvent);
             }
             break;
         default:
@@ -665,6 +681,7 @@ static void executableDeviceHdlr(void *cookie, uint8_t *payload, uint16_t len, u
 
 static int sendExecutable(sh2_t *pSh2, uint8_t cmd)
 {
+    if (pSh2->pShtp == 0) return SH2_ERR;  // not open
     return shtp_send(pSh2->pShtp, pSh2->executableChan, &cmd, 1);
 }
 
@@ -1674,17 +1691,32 @@ const sh2_Op_t finishCalOp = {
 // SHTP Event Callback
 
 static void shtpEventCallback(void *cookie, shtp_Event_t shtpEvent) {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = (sh2_t *)cookie;
 
-    sh2AsyncEvent.eventId = SH2_SHTP_EVENT;
-    sh2AsyncEvent.shtpEvent = shtpEvent;
+    pSh2->asyncEvent.eventId = SH2_SHTP_EVENT;
+    pSh2->asyncEvent.shtpEvent = shtpEvent;
     if (pSh2->eventCallback) {
-        pSh2->eventCallback(pSh2->eventCookie, &sh2AsyncEvent);
+        pSh2->eventCallback(pSh2->eventCookie, &pSh2->asyncEvent);
     }
 }
 
 // ------------------------------------------------------------------------
 // Public functions
+
+bool sh2_select(sh2_Hal_t *pHal)
+{
+    sh2_t *pFound = 0;
+
+    if (pHal == 0) return false;
+    SH2_LOCK();
+    for (int n = 0; n < SH2_MAX_INSTANCES; n++) {
+        if (sh2Instances[n].pHal == pHal) pFound = &sh2Instances[n];
+    }
+    SH2_UNLOCK();
+    if (pFound == 0) return false;
+    pCurrent = pFound;
+    return true;
+}
 
 /**
  * @brief Open a session with a sensor hub.
@@ -1704,19 +1736,31 @@ static void shtpEventCallback(void *cookie, shtp_Event_t shtpEvent) {
 int sh2_open(sh2_Hal_t *pHal,
              sh2_EventCallback_t *eventCallback, void *eventCookie)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = 0;
     
     // Validate parameters
     if (pHal == 0) return SH2_ERR_BAD_PARAM;
 
-    // Clear everything in sh2 structure.
-    memset(&_sh2, 0, sizeof(_sh2));
+    // Opening the same sensor again: start over.
+    if (sh2_select(pHal)) sh2_close();
+
+    // Claim a free entry
+    SH2_LOCK();
+    for (int n = 0; n < SH2_MAX_INSTANCES; n++) {
+        if (sh2Instances[n].pHal == 0) {
+            pSh2 = &sh2Instances[n];
+            memset(pSh2, 0, sizeof(sh2_t));
+            pSh2->pHal = pHal;
+            break;
+        }
+    }
+    SH2_UNLOCK();
+    if (pSh2 == 0) return SH2_ERR;  // SH2_MAX_INSTANCES are open already
+    pCurrent = pSh2;
         
     pSh2->resetComplete = false;  // will go true after reset response from SH.
     pSh2->controlChan = 0xFF;  // An invalid value since we don't know yet.
     
-    // Store reference to HAL for future use.
-    pSh2->pHal = pHal;
     pSh2->eventCallback = eventCallback;
     pSh2->eventCookie = eventCookie;
     pSh2->sensorCallback = 0;
@@ -1726,23 +1770,24 @@ int sh2_open(sh2_Hal_t *pHal,
     pSh2->pShtp = shtp_open(pSh2->pHal);
     if (pSh2->pShtp == 0) {
         // Error opening SHTP
+        pSh2->pHal = 0;
         return SH2_ERR;
     }
 
     // Register SHTP event callback
-    shtp_setEventCallback(pSh2->pShtp, shtpEventCallback, &_sh2);
+    shtp_setEventCallback(pSh2->pShtp, shtpEventCallback, pSh2);
 
     // Register with SHTP
     // Register SH2 handlers
-    shtp_listenAdvert(pSh2->pShtp, GUID_SENSORHUB, sensorhubAdvertHdlr, &_sh2);
-    shtp_listenChan(pSh2->pShtp, GUID_SENSORHUB, "control", sensorhubControlHdlr, &_sh2);
-    shtp_listenChan(pSh2->pShtp, GUID_SENSORHUB, "inputNormal", sensorhubInputNormalHdlr, &_sh2);
-    shtp_listenChan(pSh2->pShtp, GUID_SENSORHUB, "inputWake", sensorhubInputWakeHdlr, &_sh2);
-    shtp_listenChan(pSh2->pShtp, GUID_SENSORHUB, "inputGyroRv", sensorhubInputGyroRvHdlr, &_sh2);
+    shtp_listenAdvert(pSh2->pShtp, GUID_SENSORHUB, sensorhubAdvertHdlr, pSh2);
+    shtp_listenChan(pSh2->pShtp, GUID_SENSORHUB, "control", sensorhubControlHdlr, pSh2);
+    shtp_listenChan(pSh2->pShtp, GUID_SENSORHUB, "inputNormal", sensorhubInputNormalHdlr, pSh2);
+    shtp_listenChan(pSh2->pShtp, GUID_SENSORHUB, "inputWake", sensorhubInputWakeHdlr, pSh2);
+    shtp_listenChan(pSh2->pShtp, GUID_SENSORHUB, "inputGyroRv", sensorhubInputGyroRvHdlr, pSh2);
 
     // Register EXECUTABLE handlers
-    shtp_listenAdvert(pSh2->pShtp, GUID_EXECUTABLE, executableAdvertHdlr, &_sh2);
-    shtp_listenChan(pSh2->pShtp, GUID_EXECUTABLE, "device", executableDeviceHdlr, &_sh2);
+    shtp_listenAdvert(pSh2->pShtp, GUID_EXECUTABLE, executableAdvertHdlr, pSh2);
+    shtp_listenChan(pSh2->pShtp, GUID_EXECUTABLE, "device", executableDeviceHdlr, pSh2);
 
     // Wait for reset notifications to arrive.
     // The client can't talk to the sensor hub until that happens.
@@ -1767,12 +1812,15 @@ int sh2_open(sh2_Hal_t *pHal,
  */
 void sh2_close(void)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
     
+    if (pSh2->pShtp == 0) return;  // not open
     shtp_close(pSh2->pShtp);
 
-    // Clear everything in sh2 structure.
+    // Clear everything in sh2 structure. (pHal = 0 makes the entry free again.)
+    SH2_LOCK();
     memset(pSh2, 0, sizeof(sh2_t));
+    SH2_UNLOCK();
 }
 
 /**
@@ -1782,8 +1830,9 @@ void sh2_close(void)
  */
 void sh2_service(void)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
     
+    if (pSh2->pShtp == 0) return;  // not open
     shtp_service(pSh2->pShtp);
 }
 
@@ -1796,7 +1845,7 @@ void sh2_service(void)
  */
 int sh2_setSensorCallback(sh2_SensorCallback_t *callback, void *cookie)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
     
     pSh2->sensorCallback = callback;
     pSh2->sensorCookie = cookie;
@@ -1811,7 +1860,7 @@ int sh2_setSensorCallback(sh2_SensorCallback_t *callback, void *cookie)
  */
 int sh2_devReset(void)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     return sendExecutable(pSh2, EXECUTABLE_DEVICE_CMD_RESET);
 }
@@ -1823,7 +1872,7 @@ int sh2_devReset(void)
  */
 int sh2_devOn(void)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     return sendExecutable(pSh2, EXECUTABLE_DEVICE_CMD_ON);
 }
@@ -1835,7 +1884,7 @@ int sh2_devOn(void)
  */
 int sh2_devSleep(void)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     return sendExecutable(pSh2, EXECUTABLE_DEVICE_CMD_SLEEP);
 }
@@ -1848,7 +1897,7 @@ int sh2_devSleep(void)
  */
 int sh2_getProdIds(sh2_ProductIds_t *prodIds)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
     
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -1867,7 +1916,7 @@ int sh2_getProdIds(sh2_ProductIds_t *prodIds)
  */
 int sh2_getSensorConfig(sh2_SensorId_t sensorId, sh2_SensorConfig_t *pConfig)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
     
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -1888,7 +1937,7 @@ int sh2_getSensorConfig(sh2_SensorId_t sensorId, sh2_SensorConfig_t *pConfig)
  */
 int sh2_setSensorConfig(sh2_SensorId_t sensorId, const sh2_SensorConfig_t *pConfig)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
     
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -1909,7 +1958,7 @@ int sh2_setSensorConfig(sh2_SensorId_t sensorId, const sh2_SensorConfig_t *pConf
  */
 int sh2_getMetadata(sh2_SensorId_t sensorId, sh2_SensorMetadata_t *pData)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
     
     // pData must be non-null
     if (pData == 0) return SH2_ERR_BAD_PARAM;
@@ -1958,7 +2007,7 @@ int sh2_getMetadata(sh2_SensorId_t sensorId, sh2_SensorMetadata_t *pData)
  */
 int sh2_getFrs(uint16_t recordId, uint32_t *pData, uint16_t *words)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
     
     if ((pData == 0) || (words == 0)) {
         return SH2_ERR_BAD_PARAM;
@@ -1985,7 +2034,7 @@ int sh2_getFrs(uint16_t recordId, uint32_t *pData, uint16_t *words)
  */
 int sh2_setFrs(uint16_t recordId, uint32_t *pData, uint16_t words)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
     
     if ((pData == 0) && (words != 0)) {
         return SH2_ERR_BAD_PARAM;
@@ -2011,7 +2060,7 @@ int sh2_setFrs(uint16_t recordId, uint32_t *pData, uint16_t words)
  */
 int sh2_getErrors(uint8_t severity, sh2_ErrorRecord_t *pErrors, uint16_t *numErrors)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
     
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -2032,7 +2081,7 @@ int sh2_getErrors(uint8_t severity, sh2_ErrorRecord_t *pErrors, uint16_t *numErr
  */
 int sh2_getCounts(sh2_SensorId_t sensorId, sh2_Counts_t *pCounts)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
     
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -2051,7 +2100,7 @@ int sh2_getCounts(sh2_SensorId_t sensorId, sh2_Counts_t *pCounts)
  */
 int sh2_clearCounts(sh2_SensorId_t sensorId)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -2074,7 +2123,7 @@ int sh2_clearCounts(sh2_SensorId_t sensorId)
 int sh2_setTareNow(uint8_t axes,    // SH2_TARE_X | SH2_TARE_Y | SH2_TARE_Z
                    sh2_TareBasis_t basis)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -2095,7 +2144,7 @@ int sh2_setTareNow(uint8_t axes,    // SH2_TARE_X | SH2_TARE_Y | SH2_TARE_Z
  */
 int sh2_clearTare(void)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -2114,7 +2163,7 @@ int sh2_clearTare(void)
  */
 int sh2_persistTare(void)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -2134,7 +2183,7 @@ int sh2_persistTare(void)
  */
 int sh2_setReorientation(sh2_Quaternion_t *orientation)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -2162,7 +2211,7 @@ int sh2_setReorientation(sh2_Quaternion_t *orientation)
  */
 int sh2_reinitialize(void)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     return opProcess(pSh2, &reinitOp);
 }
@@ -2174,7 +2223,7 @@ int sh2_reinitialize(void)
  */
 int sh2_saveDcdNow(void)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     return opProcess(pSh2, &saveDcdNowOp);
 }
@@ -2187,7 +2236,7 @@ int sh2_saveDcdNow(void)
  */
 int sh2_getOscType(sh2_OscType_t *pOscType)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     pSh2->opData.getOscType.pOscType = pOscType;
 
@@ -2202,7 +2251,7 @@ int sh2_getOscType(sh2_OscType_t *pOscType)
  */
 int sh2_setCalConfig(uint8_t sensors)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     pSh2->opData.calConfig.sensors = sensors;
 
@@ -2217,7 +2266,7 @@ int sh2_setCalConfig(uint8_t sensors)
  */
 int sh2_getCalConfig(uint8_t *pSensors)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     pSh2->opData.getCalConfig.pSensors = pSensors;
 
@@ -2232,7 +2281,7 @@ int sh2_getCalConfig(uint8_t *pSensors)
  */
 int sh2_setDcdAutoSave(bool enabled)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -2251,7 +2300,7 @@ int sh2_setDcdAutoSave(bool enabled)
  */
 int sh2_flush(sh2_SensorId_t sensorId)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -2268,7 +2317,7 @@ int sh2_flush(sh2_SensorId_t sensorId)
  */
 int sh2_clearDcdAndReset(void)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -2286,7 +2335,7 @@ int sh2_clearDcdAndReset(void)
  */
 int sh2_startCal(uint32_t interval_us)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -2304,7 +2353,7 @@ int sh2_startCal(uint32_t interval_us)
  */
 int sh2_finishCal(sh2_CalStatus_t *status)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
@@ -2320,7 +2369,7 @@ int sh2_finishCal(sh2_CalStatus_t *status)
  */
 int sh2_setIZro(sh2_IZroMotionIntent_t intent)
 {
-    sh2_t *pSh2 = &_sh2;
+    sh2_t *pSh2 = pCurrent;
 
     // clear opData
     memset(&pSh2->opData, 0, sizeof(sh2_OpData_t));
